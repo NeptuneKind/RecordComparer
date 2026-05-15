@@ -1,0 +1,37 @@
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Variables locales / secretos
+.env
+.env.*
+
+# Claude local
+.claude/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# SQLite runtime
+db/*.db
+db/*.db-wal
+db/*.db-shm
+db/*.sqlite
+db/*.sqlite3
+
+# Logs
+*.log
+
+# Sistema / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Builds
+build/
+dist/
+*.spec
