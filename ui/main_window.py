@@ -39,10 +39,10 @@ class TitleBar(QWidget):
         layout.addStretch()
 
         self._max_btn = QPushButton("□")
-        for text, hover_bg, slot in (
-            ("─", C_SLATE_DARK,  parent.showMinimized),
-            ("□", C_SLATE_DARK,  self._toggle_max),
-            ("✕", C_CLOSE_HOVER, parent.close),
+        for text, hover_bg, slot, fsize in (
+            ("─", C_SLATE_DARK,  parent.showMinimized, 15),
+            ("□", C_SLATE_DARK,  self._toggle_max,     20),
+            ("✕", C_CLOSE_HOVER, parent.close,         15),
         ):
             btn = QPushButton(text)
             btn.setFixedSize(46, 42)
@@ -52,7 +52,7 @@ class TitleBar(QWidget):
                     background: transparent;
                     color: {C_LIGHT_BLUE};
                     border: none;
-                    font-size: 15px;
+                    font-size: {fsize}px;
                 }}
                 QPushButton:hover  {{ background: {hover_bg}; color: {C_GHOST_WHITE}; }}
                 QPushButton:pressed {{ background: {C_BLACK};  color: {C_LIGHT_BLUE}; }}
@@ -175,11 +175,37 @@ class WorkspaceWidget(QWidget):
         v_splitter.addWidget(self.results_table)
         v_splitter.setSizes([160, 500])
 
+        self.file_panel.files_changed.connect(
+            lambda _: self.search_panel.refresh_columns()
+        )
+        self.search_panel.search_results_ready.connect(
+            self.results_table.show_results
+        )
+        self.search_panel.clear_filters_requested.connect(
+            self.results_table.clear_results
+        )
+        self.search_panel.set_checked_files_getter(self.file_panel.get_checked_file_ids)
+        self.file_panel.checked_files_changed.connect(
+            self.search_panel.on_file_selection_changed
+        )
+
+        from ui.loading_overlay import LoadingOverlay
+        self.overlay = LoadingOverlay(self)
+        self.file_panel.loading_started.connect(self.overlay.show_with_message)
+        self.file_panel.loading_finished.connect(self.overlay.hide_overlay)
+        self.search_panel.loading_started.connect(self.overlay.show_with_message)
+        self.search_panel.loading_finished.connect(self.overlay.hide_overlay)
+
         h_splitter.addWidget(self.file_panel)
         h_splitter.addWidget(v_splitter)
         h_splitter.setSizes([280, 740])
 
         layout.addWidget(h_splitter)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, 'overlay'):
+            self.overlay.resize(self.size())
 
 
 class MainWindow(QMainWindow):
@@ -205,6 +231,7 @@ class MainWindow(QMainWindow):
         self.workspace = WorkspaceWidget()
         self.stack.addWidget(self.empty_state)  # index 0
         self.stack.addWidget(self.workspace)    # index 1
+        self.workspace.file_panel.files_changed.connect(self._on_files_changed)
         root_layout.addWidget(self.stack)
 
         # Grip de resize en esquina inferior derecha
@@ -220,7 +247,12 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(grip_row)
 
         self.setCentralWidget(root)
-        self._show_empty()
+
+        from core.data_engine import has_files
+        if has_files():
+            self.show_workspace()
+        else:
+            self._show_empty()
 
     def _show_empty(self) -> None:
         self.stack.setCurrentIndex(0)
@@ -229,5 +261,10 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(1)
 
     def _handle_upload(self) -> None:
-        # Placeholder hasta que FilePanel maneje la lógica real
-        self.show_workspace()
+        self.workspace.file_panel.upload_files()
+
+    def _on_files_changed(self, has_files: bool) -> None:
+        if has_files:
+            self.show_workspace()
+        else:
+            self._show_empty()

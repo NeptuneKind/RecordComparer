@@ -81,11 +81,11 @@ def load_file(
 
     with get_connection() as conn:
         existing = conn.execute(
-            "SELECT id, file_hash FROM files WHERE path = ?", (str(path),)
+            "SELECT id, file_hash, is_active FROM files WHERE path = ?", (str(path),)
         ).fetchone()
 
         if existing:
-            if existing["file_hash"] == file_hash:
+            if existing["file_hash"] == file_hash and existing["is_active"]:
                 return {"status": "unchanged", "file_id": existing["id"], "message": "File unchanged."}
             _remove_file_data(conn, existing["id"])
             file_id = existing["id"]
@@ -119,7 +119,7 @@ def load_file(
             file_id = cur.lastrowid
         else:
             conn.execute(
-                """UPDATE files SET file_hash=?, sheet_name=?, header_row=?,
+                """UPDATE files SET is_active=1, file_hash=?, sheet_name=?, header_row=?,
                    row_count=?, col_count=?, last_sync=? WHERE id=?""",
                 (file_hash, sheet_name, header_row, len(df), len(df.columns), now, file_id),
             )
