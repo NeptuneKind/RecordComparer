@@ -6,17 +6,18 @@ from pathlib import Path
 import pandas as pd
 
 from db.database import get_connection
+from core import record_index
 
 # Columnas conocidas que contienen datos de QR/etiqueta ONT.
 # Al cargar un archivo, cualquier columna cuyo nombre (normalizado) esté aquí
 # se marca automáticamente como is_qr_target=1.
 QR_TARGET_COLUMNS: frozenset[str] = frozenset({
-    # --- Schema normalizado (TESTEO / RETEST / ETIQUETA) ---
+    # --- Schema normalizado ONT Tester (tabla operations) ---
     "sn",
     "mac",
-    "ssid",
-    "ssid_5g",
-    "password",
+    "wifi24",
+    "wifi5",
+    "passwifi",
 })
 
 
@@ -86,7 +87,10 @@ def load_file(
 
         if existing:
             if existing["file_hash"] == file_hash and existing["is_active"]:
-                return {"status": "unchanged", "file_id": existing["id"], "message": "File unchanged."}
+                fid = existing["id"]
+                if not record_index.has_file(fid):
+                    _build_index_from_db(conn, fid)
+                return {"status": "unchanged", "file_id": fid, "message": "File unchanged."}
             _remove_file_data(conn, existing["id"])
             file_id = existing["id"]
             action = "updated"
@@ -125,9 +129,10 @@ def load_file(
             )
 
         col_id_map = _insert_columns(conn, file_id, df)
-        _insert_records(conn, file_id, df, col_id_map)
+        records_data = _insert_records(conn, file_id, df, col_id_map)
         conn.commit()
 
+    record_index.build(file_id, records_data)
     return {"status": action, "file_id": file_id, "message": f"File {action}: {path.name}"}
 
 
@@ -137,6 +142,7 @@ def remove_file(file_id: int) -> None:
         _remove_file_data(conn, file_id)
         conn.execute("UPDATE files SET is_active = 0 WHERE id = ?", (file_id,))
         conn.commit()
+    record_index.remove(file_id)
 
 
 def list_files() -> list[dict]:
@@ -183,26 +189,76 @@ def _insert_columns(conn, file_id: int, df: pd.DataFrame) -> dict[str, int]:
     return col_id_map
 
 
-def _insert_records(conn, file_id: int, df: pd.DataFrame, col_id_map: dict[str, int]) -> None:
-    for row_index, row in df.iterrows():
-        data_json = json.dumps(row.to_dict(), ensure_ascii=False)
-        cur = conn.execute(
-            "INSERT INTO records (file_id, row_index, data) VALUES (?, ?, ?)",
-            (file_id, int(row_index), data_json),
-        )
-        record_id = cur.lastrowid
+def _insert_records(
+    conn, file_id: int, df: pd.DataFrame, col_id_map: dict[str, int]
+) -> list[tuple[int, dict]]:
+    # Materializar filas una sola vez para evitar iterar el DataFrame múltiples veces
+    row_data = [(int(ri), row.to_dict()) for ri, row in df.iterrows()]
+    if not row_data:
+        return []
 
-        values = [
-            (record_id, col_id_map[col], str(val) if val != "" else None)
-            for col, val in row.items()
+    # Inserción masiva de records — un executemany en lugar de N inserts individuales
+    conn.executemany(
+        "INSERT INTO records (file_id, row_index, data) VALUES (?,?,?)",
+        [(file_id, ri, json.dumps(d, ensure_ascii=False)) for ri, d in row_data],
+    )
+    # cursor.lastrowid no se actualiza tras executemany — usar last_insert_rowid()
+    last_id  = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    first_id = last_id - len(row_data) + 1
+
+    # Inserción masiva de record_values — todos los valores en un solo executemany
+    conn.executemany(
+        "INSERT INTO record_values (record_id, column_id, value) VALUES (?,?,?)",
+        [
+            (first_id + i, col_id_map[col], str(val) if val != "" else None)
+            for i, (_, d) in enumerate(row_data)
+            for col, val in d.items()
             if col in col_id_map
-        ]
-        conn.executemany(
-            "INSERT INTO record_values (record_id, column_id, value) VALUES (?, ?, ?)",
-            values,
-        )
+        ],
+    )
+
+    return [(first_id + i, d) for i, (_, d) in enumerate(row_data)]
 
 
 def _remove_file_data(conn, file_id: int) -> None:
+    conn.execute(
+        "DELETE FROM record_values WHERE record_id IN (SELECT id FROM records WHERE file_id = ?)",
+        (file_id,),
+    )
     conn.execute("DELETE FROM records WHERE file_id = ?", (file_id,))
     conn.execute("DELETE FROM columns WHERE file_id = ?", (file_id,))
+
+
+def warm_index() -> None:
+    """Puebla el índice en memoria desde la DB al iniciar la app."""
+    with get_connection() as conn:
+        active = conn.execute("SELECT id FROM files WHERE is_active=1").fetchall()
+        for row in active:
+            _build_index_from_db(conn, row["id"])
+
+
+def _build_index_from_db(conn, file_id: int) -> None:
+    """Reconstruye el índice de un archivo leyendo solo las columnas indexadas desde la DB."""
+    idx_cols = list(record_index.indexed_cols())
+    ph = ",".join("?" * len(idx_cols))
+    rows = conn.execute(
+        f"""
+        SELECT r.id AS record_id, c.col_name, rv.value
+        FROM record_values rv
+        JOIN records r ON rv.record_id = r.id
+        JOIN columns c ON rv.column_id = c.id
+        WHERE r.file_id = ?
+          AND LOWER(c.col_name) IN ({ph})
+          AND rv.value IS NOT NULL
+        """,
+        [file_id] + idx_cols,
+    ).fetchall()
+
+    records_map: dict[int, dict] = {}
+    for row in rows:
+        rid = row["record_id"]
+        if rid not in records_map:
+            records_map[rid] = {}
+        records_map[rid][row["col_name"]] = row["value"]
+
+    record_index.build(file_id, list(records_map.items()))

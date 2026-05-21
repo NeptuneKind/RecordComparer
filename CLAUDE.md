@@ -16,7 +16,7 @@ Cada vez que el contexto se compacte (resumen automático de mensajes anteriores
 ## Paths del sistema
 
 - Usuario siempre como: `C:\Users\PAULUR~1\`
-- Proyecto: `C:\Users\PAULUR~1\Documents\NEXTGENIT\RecordComparer\`
+- Proyecto: `C:\Users\PAULUR~1\Documents\GitHub\RecordComparer\`
 - Vault Obsidian: `C:\Users\PAULUR~1\Documents\dev-brain\`
 
 ## Permisos de lectura
@@ -36,6 +36,13 @@ Tengo permiso de lectura sobre cualquier archivo relacionado con la tarea en cur
 - Ya funcione y el usuario NO haya reportado explícitamente que falla.
 
 Puedo **señalar** observaciones de mejora sobre código que funciona, pero solo como comentario — nunca tocar sin autorización.
+
+## Comentarios en código
+
+- Siempre en **español**
+- Estilo: al grano, explicativo de para qué sirve la sección — no describir lo que ya es obvio por el código
+- Ejemplo correcto: `# Agrupa resultados por archivo para construir las secciones colapsables`
+- Ejemplo incorrecto: `# Loop through results` o `# This function returns a list`
 
 ## Stack y arquitectura
 

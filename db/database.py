@@ -47,8 +47,9 @@ CREATE TABLE IF NOT EXISTS record_values (
     value     TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_colval      ON record_values(column_id, value);
-CREATE INDEX IF NOT EXISTS idx_val_global  ON record_values(value);
+CREATE INDEX IF NOT EXISTS idx_colval       ON record_values(column_id, value);
+CREATE INDEX IF NOT EXISTS idx_val_global   ON record_values(value);
+CREATE INDEX IF NOT EXISTS idx_rv_record    ON record_values(record_id);
 CREATE INDEX IF NOT EXISTS idx_records_file ON records(file_id);
 
 CREATE TABLE IF NOT EXISTS search_history (

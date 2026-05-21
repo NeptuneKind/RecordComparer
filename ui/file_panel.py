@@ -1,4 +1,4 @@
-from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QSize, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QPushButton,
@@ -17,6 +17,32 @@ C_GREEN_HOVER = "#05935F"
 C_GREEN_PRESS = "#035C3D"
 C_CLOSE_RED   = "#C0392B"
 C_CLOSE_RED_D = "#962d22"
+
+
+class _FileWorker(QObject):
+    """Worker de archivo: corre en hilo secundario, un solo hilo para todas las ops."""
+
+    upload_done = pyqtSignal(bool)   # True = hubo cambios
+    delete_done = pyqtSignal()
+    clear_done  = pyqtSignal()
+
+    @pyqtSlot(list)
+    def handle_upload(self, paths: list) -> None:
+        changed = any(
+            load_file(p)["status"] in ("loaded", "updated") for p in paths
+        )
+        self.upload_done.emit(changed)
+
+    @pyqtSlot(int)
+    def handle_delete(self, file_id: int) -> None:
+        remove_file(file_id)
+        self.delete_done.emit()
+
+    @pyqtSlot(list)
+    def handle_clear(self, file_ids: list) -> None:
+        for fid in file_ids:
+            remove_file(fid)
+        self.clear_done.emit()
 
 
 class ConfirmDialog(QDialog):
@@ -208,8 +234,14 @@ class FileItem(QWidget):
 class FilePanel(QWidget):
     files_changed         = pyqtSignal(bool)
     checked_files_changed = pyqtSignal(list)
-    loading_started       = pyqtSignal(str)    # mensaje a mostrar en overlay
+    loading_started       = pyqtSignal(str)
     loading_finished      = pyqtSignal()
+    search_refresh_needed = pyqtSignal()       # emitida DESPUÉS de loading_finished
+
+    # Señales internas para despachar trabajo al hilo secundario
+    _req_upload = pyqtSignal(list)
+    _req_delete = pyqtSignal(int)
+    _req_clear  = pyqtSignal(list)
 
     def __init__(self):
         super().__init__()
@@ -301,6 +333,19 @@ class FilePanel(QWidget):
 
         self._file_map:     dict[int, str] = {}
         self._checked_ids:  set[int]      = set()
+
+        # Worker persistente — un único hilo para todas las operaciones de archivo
+        self._worker = _FileWorker()
+        self._work_thread = QThread(self)
+        self._worker.moveToThread(self._work_thread)
+        self._req_upload.connect(self._worker.handle_upload)
+        self._req_delete.connect(self._worker.handle_delete)
+        self._req_clear.connect(self._worker.handle_clear)
+        self._worker.upload_done.connect(self._on_upload_done)
+        self._worker.delete_done.connect(self._on_delete_done)
+        self._worker.clear_done.connect(self._on_clear_done)
+        self._work_thread.start()
+
         self._refresh_list()
 
     def upload_files(self) -> None:
@@ -314,23 +359,15 @@ class FilePanel(QWidget):
             return
         msg = "Cargando archivos..." if len(paths) > 1 else "Cargando archivo..."
         self.loading_started.emit(msg)
-        QTimer.singleShot(40, lambda: self._do_upload(paths))
+        self._req_upload.emit(paths)
 
-    def _do_upload(self, paths: list) -> None:
-        from pathlib import Path
-        loaded_paths = set(self._file_map.values())
-        changed = False
-        for path in paths:
-            resolved = str(Path(path).resolve())
-            if resolved in loaded_paths:
-                continue
-            result = load_file(path)
-            if result["status"] in ("loaded", "updated"):
-                changed = True
+    def _on_upload_done(self, changed: bool) -> None:
         if changed:
             self._refresh_list()
             self.files_changed.emit(bool(self._file_map))
         self.loading_finished.emit()
+        if changed:
+            self.search_refresh_needed.emit()
 
     def get_checked_file_ids(self) -> list[int]:
         return [fid for fid in self._file_map if fid in self._checked_ids]
@@ -370,14 +407,14 @@ class FilePanel(QWidget):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self.loading_started.emit("Limpiando todos los archivos...")
-        QTimer.singleShot(40, self._do_clear)
+        self._req_clear.emit(list(self._file_map.keys()))  # snapshot de IDs
 
-    def _do_clear(self) -> None:
-        for file_id in list(self._file_map):
-            remove_file(file_id)
+    def _on_clear_done(self) -> None:
+        self._checked_ids.clear()
         self._refresh_list()
         self.files_changed.emit(False)
         self.loading_finished.emit()
+        self.search_refresh_needed.emit()
 
     def _show_context_menu(self, pos) -> None:
         item = self._list.itemAt(pos)
@@ -441,10 +478,10 @@ class FilePanel(QWidget):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self.loading_started.emit(f"Eliminando «{display_name}»...")
-        QTimer.singleShot(40, lambda: self._do_delete(file_id))
+        self._req_delete.emit(file_id)
 
-    def _do_delete(self, file_id: int) -> None:
-        remove_file(file_id)
+    def _on_delete_done(self) -> None:
         self._refresh_list()
         self.files_changed.emit(bool(self._file_map))
         self.loading_finished.emit()
+        self.search_refresh_needed.emit()

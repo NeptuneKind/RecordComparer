@@ -1,7 +1,8 @@
-from PyQt6.QtCore import Qt, QPoint
+from PyQt6.QtCore import QEvent, QObject, Qt, QPoint
+from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QPushButton,
-    QSizeGrip, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QLabel, QMainWindow, QPushButton,
+    QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 # ── Paleta ────────────────────────────────────────────────────────────────────
@@ -15,6 +16,81 @@ C_GREEN_HOVER = "#05935F"
 C_GREEN_PRESS = "#035C3D"
 C_CLOSE_HOVER = "#C0392B"   # rojo cierre — reconocible, dentro del tono oscuro
 
+# ── Resize por bordes (cross-platform: Qt startSystemResize) ─────────────────
+_BORDER = 8
+
+_RESIZE_CURSORS = {
+    (-1, -1): Qt.CursorShape.SizeFDiagCursor,
+    ( 1,  1): Qt.CursorShape.SizeFDiagCursor,
+    (-1,  1): Qt.CursorShape.SizeBDiagCursor,
+    ( 1, -1): Qt.CursorShape.SizeBDiagCursor,
+    (-1,  0): Qt.CursorShape.SizeHorCursor,
+    ( 1,  0): Qt.CursorShape.SizeHorCursor,
+    ( 0, -1): Qt.CursorShape.SizeVerCursor,
+    ( 0,  1): Qt.CursorShape.SizeVerCursor,
+}
+
+_EDGE_FLAGS = {
+    (-1, -1): Qt.Edge.LeftEdge  | Qt.Edge.TopEdge,
+    (-1,  0): Qt.Edge.LeftEdge,
+    (-1,  1): Qt.Edge.LeftEdge  | Qt.Edge.BottomEdge,
+    ( 0, -1): Qt.Edge.TopEdge,
+    ( 0,  1): Qt.Edge.BottomEdge,
+    ( 1, -1): Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+    ( 1,  0): Qt.Edge.RightEdge,
+    ( 1,  1): Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+}
+
+
+class _ResizeFilter(QObject):
+    """Filtro de QApplication: habilita resize por bordes en ventana frameless."""
+
+    def __init__(self, window: QMainWindow):
+        super().__init__(window)
+        self._win = window
+        self._cursor_active = False
+
+    def eventFilter(self, obj, event) -> bool:
+        if hasattr(self._win, "title_bar") and self._win.title_bar._is_maximized:
+            if self._cursor_active:
+                QApplication.restoreOverrideCursor()
+                self._cursor_active = False
+            return False
+        t = event.type()
+        if t == QEvent.Type.MouseMove:
+            lpos = self._win.mapFromGlobal(event.globalPosition().toPoint())
+            hd, vd = self._zone(lpos)
+            cursor_shape = _RESIZE_CURSORS.get((hd, vd))
+            if cursor_shape is not None:
+                if not self._cursor_active:
+                    QApplication.setOverrideCursor(QCursor(cursor_shape))
+                    self._cursor_active = True
+                else:
+                    QApplication.changeOverrideCursor(QCursor(cursor_shape))
+            elif self._cursor_active:
+                QApplication.restoreOverrideCursor()
+                self._cursor_active = False
+        elif t == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.MouseButton.LeftButton:
+                lpos = self._win.mapFromGlobal(event.globalPosition().toPoint())
+                hd, vd = self._zone(lpos)
+                edges = _EDGE_FLAGS.get((hd, vd))
+                if edges is not None:
+                    self._win.windowHandle().startSystemResize(edges)
+                    return True
+        return False
+
+    def _zone(self, lpos) -> tuple[int, int]:
+        w, h = self._win.width(), self._win.height()
+        tb_h = self._win.title_bar.height() if hasattr(self._win, 'title_bar') else 0
+        hd = -1 if lpos.x() < _BORDER else (1 if lpos.x() > w - _BORDER else 0)
+        # Borde superior no existe: TitleBar lo ocupa; solo detectar borde inferior
+        vd = 1 if lpos.y() > h - _BORDER else 0
+        # Excluir zona lateral del TitleBar para proteger sus botones
+        if lpos.y() < tb_h:
+            hd = 0
+        return hd, vd
+
 
 class TitleBar(QWidget):
     """Barra de título custom: arrastra la ventana, toggle max con doble click."""
@@ -25,6 +101,8 @@ class TitleBar(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"background-color: {C_BLACK};")
         self._drag_pos: QPoint | None = None
+        self._is_maximized = False
+        self._restore_geom = None
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 0, 2, 0)
@@ -38,11 +116,12 @@ class TitleBar(QWidget):
         layout.addWidget(lbl)
         layout.addStretch()
 
-        self._max_btn = QPushButton("□")
-        for text, hover_bg, slot, fsize in (
-            ("─", C_SLATE_DARK,  parent.showMinimized, 15),
-            ("□", C_SLATE_DARK,  self._toggle_max,     20),
-            ("✕", C_CLOSE_HOVER, parent.close,         15),
+        # Glyphs de Segoe MDL2 Assets: min=E921, max=E922, restore=E923, close=E8BB
+        self._max_btn = QPushButton("")
+        for text, hover_bg, slot in (
+            ("", C_SLATE_DARK,  lambda: parent.setWindowState(Qt.WindowState.WindowMinimized)),
+            ("", C_SLATE_DARK,  self._toggle_max),
+            ("", C_CLOSE_HOVER, parent.close),
         ):
             btn = QPushButton(text)
             btn.setFixedSize(46, 42)
@@ -52,28 +131,35 @@ class TitleBar(QWidget):
                     background: transparent;
                     color: {C_LIGHT_BLUE};
                     border: none;
-                    font-size: {fsize}px;
+                    font-family: 'Segoe MDL2 Assets';
+                    font-size: 10px;
+                    outline: none;
                 }}
                 QPushButton:hover  {{ background: {hover_bg}; color: {C_GHOST_WHITE}; }}
                 QPushButton:pressed {{ background: {C_BLACK};  color: {C_LIGHT_BLUE}; }}
             """)
             btn.clicked.connect(slot)
-            if text == "□":
+            if text == "":
                 self._max_btn = btn
             layout.addWidget(btn)
 
     def _toggle_max(self) -> None:
+        from PyQt6.QtWidgets import QApplication
         w = self.window()
-        if w.isMaximized():
-            w.showNormal()
-            self._max_btn.setText("□")
+        if self._is_maximized:
+            if self._restore_geom:
+                w.setGeometry(self._restore_geom)
+            self._is_maximized = False
+            self._max_btn.setText("")   # maximizar
         else:
-            w.showMaximized()
-            self._max_btn.setText("❐")
+            self._restore_geom = w.geometry()
+            w.setGeometry(w.screen().availableGeometry())
+            self._is_maximized = True
+            self._max_btn.setText("")   # restaurar
 
     # ── drag ──────────────────────────────────────────────────────────────────
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and not self._is_maximized:
             self._drag_pos = (
                 event.globalPosition().toPoint()
                 - self.window().frameGeometry().topLeft()
@@ -164,19 +250,23 @@ class WorkspaceWidget(QWidget):
 
         self.file_panel = FilePanel()
 
-        v_splitter = QSplitter(Qt.Orientation.Vertical)
-        v_splitter.setHandleWidth(1)
-        v_splitter.setStyleSheet(
-            f"QSplitter::handle {{ background-color: {C_LIGHT_BLUE}; }}"
-        )
+        # SearchPanel altura fija arriba, ResultsTable expande abajo
+        right_widget = QWidget()
+        right_widget.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        right_widget.setStyleSheet(f"background-color: {C_GHOST_WHITE};")
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
         self.search_panel = SearchPanel()
         self.results_table = ResultsTable()
-        v_splitter.addWidget(self.search_panel)
-        v_splitter.addWidget(self.results_table)
-        v_splitter.setSizes([160, 500])
+        right_layout.addWidget(self.search_panel)
+        right_layout.addWidget(self.results_table, stretch=1)
 
         self.file_panel.files_changed.connect(
             lambda _: self.search_panel.refresh_columns()
+        )
+        self.file_panel.search_refresh_needed.connect(
+            self.search_panel.retrigger_search_silent
         )
         self.search_panel.search_results_ready.connect(
             self.results_table.show_results
@@ -188,6 +278,9 @@ class WorkspaceWidget(QWidget):
         self.file_panel.checked_files_changed.connect(
             self.search_panel.on_file_selection_changed
         )
+        self.file_panel.checked_files_changed.connect(
+            lambda _: self.search_panel.retrigger_search()
+        )
 
         from ui.loading_overlay import LoadingOverlay
         self.overlay = LoadingOverlay(self)
@@ -197,7 +290,7 @@ class WorkspaceWidget(QWidget):
         self.search_panel.loading_finished.connect(self.overlay.hide_overlay)
 
         h_splitter.addWidget(self.file_panel)
-        h_splitter.addWidget(v_splitter)
+        h_splitter.addWidget(right_widget)
         h_splitter.setSizes([280, 740])
 
         layout.addWidget(h_splitter)
@@ -213,7 +306,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setMinimumSize(1024, 680)
-        self.resize(1280, 800)
+        self.resize(1100, 680)
 
         # Wrapper con borde de 1 px (color C_SLATE sirve de marco sutil)
         root = QWidget()
@@ -234,19 +327,9 @@ class MainWindow(QMainWindow):
         self.workspace.file_panel.files_changed.connect(self._on_files_changed)
         root_layout.addWidget(self.stack)
 
-        # Grip de resize en esquina inferior derecha
-        grip_row = QWidget()
-        grip_row.setFixedHeight(10)
-        grip_row.setStyleSheet(f"background-color: {C_BLACK};")
-        grip_layout = QHBoxLayout(grip_row)
-        grip_layout.setContentsMargins(0, 0, 0, 0)
-        grip_layout.addStretch()
-        grip = QSizeGrip(self)
-        grip.setStyleSheet("background: transparent;")
-        grip_layout.addWidget(grip)
-        root_layout.addWidget(grip_row)
-
         self.setCentralWidget(root)
+
+        QApplication.instance().installEventFilter(_ResizeFilter(self))
 
         from core.data_engine import has_files
         if has_files():
